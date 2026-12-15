@@ -275,9 +275,53 @@ impl Encoding {
         ])
     }
 
+    /// Reject a final symbol whose unused low bits are non-zero.
+    ///
+    /// A partial chunk of 2, 4, 5 or 7 symbols carries 2, 4, 1 or 3 bits
+    /// more than the bytes it decodes to. Encoders always zero those bits
+    /// (RFC 4648 section 3.5), so a non-zero value means the input is not
+    /// the canonical encoding of any byte string: e.g. `MZ======` would
+    /// otherwise decode to the same byte as `MY======`.
+    fn check_trailing_bits(&self, data: &str) -> Result<(), Error> {
+        let symbols_in_last_chunk = match self.padding {
+            Some(padding) => {
+                let padding_len = data.bytes().rev().take_while(|b| *b == padding).count();
+                if padding_len == 0 {
+                    return Ok(());
+                }
+                8 - padding_len
+            }
+            None => {
+                let rem = data.len() % 8;
+                if rem == 0 {
+                    return Ok(());
+                }
+                rem
+            }
+        };
+        let unused_bits = symbols_in_last_chunk * 5 % 8;
+        if unused_bits == 0 {
+            return Ok(());
+        }
+        // `decoded_length` has already validated the length/padding, so a
+        // final symbol exists. Its offset is the last non-padding byte.
+        let offset = data
+            .bytes()
+            .rposition(|b| Some(b) != self.padding)
+            .expect("partial chunk has a final symbol");
+        let symbol = data.as_bytes()[offset];
+        if let Some(&value) = self.inv_alphabet.get(symbol as usize) {
+            if value != 255 && value & ((1 << unused_bits) - 1) != 0 {
+                return Err(Error::InvalidSymbol { offset, symbol });
+            }
+        }
+        Ok(())
+    }
+
     /// Decode `data` with this encoding into `buf`.
     pub fn decode_buf<'a>(&self, data: &str, buf: &'a mut [u8]) -> Result<&'a mut [u8], Error> {
         let output_length = self.decoded_length(data)?;
+        self.check_trailing_bits(data)?;
         let Some(ret) = buf.get_mut(..output_length) else {
             return Err(Error::BufferTooSmall {
                 expected: output_length,
@@ -734,8 +778,20 @@ mod test {
     fn lower_case() {
         fn test(data: Vec<B32>) -> bool {
             let data: String = data.iter().map(|e| e.c as char).collect();
-            super::CROCKFORD.decode(&data.as_ref())
-                == super::CROCKFORD.decode(data.to_ascii_lowercase().as_ref())
+            // An `InvalidSymbol` error echoes the offending byte, which
+            // differs in case between the two inputs; normalize it
+            // before comparing.
+            fn normalize(result: Result<Vec<u8>, Error>) -> Result<Vec<u8>, Error> {
+                result.map_err(|e| match e {
+                    Error::InvalidSymbol { offset, symbol } => Error::InvalidSymbol {
+                        offset,
+                        symbol: symbol.to_ascii_uppercase(),
+                    },
+                    other => other,
+                })
+            }
+            normalize(super::CROCKFORD.decode(&data.as_ref()))
+                == normalize(super::CROCKFORD.decode(data.to_ascii_lowercase().as_ref()))
         }
         quickcheck::quickcheck(test as fn(Vec<B32>) -> bool)
     }
@@ -793,6 +849,31 @@ mod test {
 
         assert_eq!(super::NIX.encode(&unencoded), encoded);
         assert_eq!(super::NIX.decode(&encoded).unwrap(), unencoded);
+    }
+
+    #[test]
+    fn rejects_non_zero_trailing_bits() {
+        // Canonical encodings of "f", "fo", "foo" and "foob".
+        for valid in ["MY======", "MZXQ====", "MZXW6===", "MZXW6YQ="] {
+            assert!(super::RFC4648.decode(valid).is_ok(), "{valid}");
+        }
+        // Same inputs with a non-zero bit in the unused low bits of the
+        // final symbol; each used to decode to the same bytes as above.
+        for invalid in ["MZ======", "MZXR====", "MZXW7===", "MZXW6YR="] {
+            assert_eq!(
+                super::RFC4648.decode(invalid),
+                Err(Error::InvalidSymbol {
+                    offset: invalid.bytes().rposition(|b| b != b'=').unwrap(),
+                    symbol: invalid.as_bytes()[invalid.bytes().rposition(|b| b != b'=').unwrap()],
+                }),
+                "{invalid}"
+            );
+        }
+        // The no-padding variant rejects them too.
+        assert!(super::RFC4648_NOPAD.decode("MY").is_ok());
+        assert!(super::RFC4648_NOPAD.decode("MZ").is_err());
+        assert!(super::RFC4648_NOPAD.decode("MZXW6YQ").is_ok());
+        assert!(super::RFC4648_NOPAD.decode("MZXW6YR").is_err());
     }
 }
 
