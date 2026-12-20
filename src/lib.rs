@@ -43,7 +43,7 @@ use core::fmt::Display;
 
 /// A Base32 encoding.
 ///
-/// There are predefined encodings available at the crate root like [`RFC4846`] and you can also define your own custom encodings.
+/// There are predefined encodings available at the crate root like [`RFC4648`] and you can also define your own custom encodings.
 pub struct Encoding {
     alphabet: [u8; 32],
     inv_alphabet: [u8; 128],
@@ -127,14 +127,14 @@ impl Encoding {
 
     /// Get the alphabet used by this encoding.
     ///
-    /// Does not return extra symbols added with [`with_symbol()`].
+    /// Does not return extra symbols added with [`with_symbol()`](Self::with_symbol).
     pub const fn alphabet(&self) -> &[u8] {
         &self.alphabet
     }
 
     /// Get the length of the buffer needed to encode an input of `length` bytes.
     ///
-    /// Useful for determining the size of the buffer needed for [`encode_buf()`].
+    /// Useful for determining the size of the buffer needed for [`encode_buf()`](Self::encode_buf).
     pub fn encoded_length(&self, length: usize) -> usize {
         let num_chunks = length.div_ceil(5);
         let padding_len = if length % 5 > 0 {
@@ -174,6 +174,8 @@ impl Encoding {
     }
 
     /// Encode `data` with this encoding into `buf`.
+    ///
+    /// Returns the slice of `buf` with the decoded data.
     pub fn encode_buf<'a>(&self, data: &[u8], buf: &'a mut [u8]) -> Result<&'a mut [u8], Error> {
         let padding_len = if data.len() % 5 != 0 {
             8 - (data.len() % 5 * 8).div_ceil(5)
@@ -202,7 +204,7 @@ impl Encoding {
 
     /// Get the length of the buffer needed to decode `data`.
     ///
-    /// Useful for determining the size of the buffer needed for [`decode_buf()`].
+    /// Useful for determining the size of the buffer needed for [`decode_buf()`](Self::decode_buf).
     ///
     /// Returns an error if the length or padding are invalid.
     pub fn decoded_length(&self, data: &str) -> Result<usize, Error> {
@@ -276,6 +278,12 @@ impl Encoding {
     }
 
     /// Decode `data` with this encoding into `buf`.
+    ///
+    /// If `data` is encoded noncanonically (with trailing nonzero bits in the final symbol)
+    /// [`Err(Error::Noncanonical { .. })`](Error::Noncanonical) is returned but the decoded data
+    /// is still written to `buf`'s first [`decoded_length(data)`](Self::decoded_length) bytes.
+    ///
+    /// Returns the slice of `buf` with the decoded data.
     pub fn decode_buf<'a>(&self, data: &str, buf: &'a mut [u8]) -> Result<&'a mut [u8], Error> {
         let output_length = self.decoded_length(data)?;
         let Some(ret) = buf.get_mut(..output_length) else {
@@ -283,6 +291,8 @@ impl Encoding {
                 expected: output_length,
             });
         };
+
+        let mut error = None;
 
         let last_chunk_index = data.len().div_ceil(8).saturating_sub(1);
 
@@ -303,14 +313,21 @@ impl Encoding {
                 }
             }
 
-            dst.copy_from_slice(&self.decode_chunk(chunk_index, chunk)?[..dst.len()]);
+            let decoded = self.decode_chunk(chunk_index, chunk)?;
+            dst.copy_from_slice(&decoded[..dst.len()]);
+            if chunk_index == last_chunk_index
+                && let Some(extra) = decoded.get(dst.len()).copied()
+                && extra != 0
+            {
+                error = Some(Err(Error::Noncanonical { extra }));
+            }
         }
 
         if self.reversed {
             ret.reverse();
         }
 
-        Ok(ret)
+        error.unwrap_or(Ok(ret))
     }
 }
 
@@ -323,6 +340,11 @@ pub enum Error {
         offset: usize,
         /// The invalid symbol
         symbol: u8,
+    },
+    /// Encoding is noncanonical (trailing bits are not zero)
+    Noncanonical {
+        /// Extra bits at the end of the input.
+        extra: u8,
     },
     /// Length of the input is invalid
     InvalidLength,
@@ -344,6 +366,9 @@ impl Display for Error {
                     "invalid symbol {} (0x{symbol:02X}) at offset {offset}",
                     char::from(*symbol)
                 )
+            }
+            Self::Noncanonical { extra } => {
+                core::write!(f, "noncanonical encoding: extra trailing bits {extra:08b}")
             }
             Self::InvalidLength => f.write_str("invalid length"),
             Self::InvalidPadding => f.write_str("invalid padding"),
@@ -793,6 +818,26 @@ mod test {
 
         assert_eq!(super::NIX.encode(&unencoded), encoded);
         assert_eq!(super::NIX.decode(&encoded).unwrap(), unencoded);
+    }
+
+    #[test]
+    fn noncanonical() {
+        let mut decoded = [0; 12];
+        assert_eq!(
+            super::RFC4648.decode_buf("NZXW4Y3BNZXW42LDMFWB====", &mut decoded),
+            Err(Error::Noncanonical { extra: 16 }),
+        );
+        assert_eq!(decoded, *b"noncanonical");
+    }
+
+    #[test]
+    fn noncanonical_reversed() {
+        let mut decoded = [0; 12];
+        assert_eq!(
+            super::NIX.decode_buf("dihn6sbfdxp62qvfdxp1", &mut decoded),
+            Err(Error::Noncanonical { extra: 16 }),
+        );
+        assert_eq!(decoded, *b"noncanonical");
     }
 }
 
